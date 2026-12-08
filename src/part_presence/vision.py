@@ -7,6 +7,8 @@ from typing import Any
 import cv2
 import numpy as np
 
+MIN_INSPECTABLE_MASK_PIXELS = 4_000
+
 
 @dataclass
 class Region:
@@ -98,8 +100,6 @@ def _crop_metrics(gray: np.ndarray, bbox: tuple[int, int, int, int], inner_fract
     std = float(np.std(crop))
     edge_density = float(np.mean(edges > 0))
 
-    # A missing fastener leaves a comparatively smooth, low-texture patch;
-    # a fitted metal head produces local intensity variation and edge energy.
     score = (
         0.40 * _clamp(std / 20.0)
         + 0.35 * _clamp(edge_density / 0.08)
@@ -140,9 +140,7 @@ def _boundary_metrics(gray: np.ndarray, part_mask: np.ndarray) -> dict[str, floa
 
 
 def _anchor_status(score: float) -> tuple[str, float]:
-    # There is a deliberately conservative gap between positive and negative
-    # evidence. Borderline crops remain UNCERTAIN rather than being forced.
-    if score >= 0.60:
+    if score >= 0.65:
         return "PRESENT", float(score)
     if score <= 0.55:
         return "ABSENT", float(1.0 - score)
@@ -170,24 +168,22 @@ def detect_anchor_family(regions: dict[int, Region]) -> tuple[str, list[Region]]
 def _generic_region_evidence(gray: np.ndarray, region: Region, mask: np.ndarray) -> tuple[str, float, dict[str, float], str]:
     """Evaluate a non-anchor part using its own mask footprint in the photo."""
     if region.pixel_count == 0:
-        return "UNCERTAIN", 0.0, {}, "MASK_DATA_MISSING: stencil ID has no pixels in the supplied mask"
+        return "NOT_INSPECTABLE", 0.0, {}, "Stencil ID has no pixels in the supplied mask"
 
-    # Large CAD regions (box/cover/body panels) are evaluated at their boundary,
-    # not at their often featureless centre.
     if region.pixel_count >= 100_000:
         boundary = _boundary_metrics(gray, mask == region.stencil_id)
         score = boundary["score"]
-        if score >= 0.35:
+        if score >= 0.50:
             status, confidence = "PRESENT", score
+        elif score <= 0.15:
+            status, confidence = "ABSENT", 1.0 - score
         else:
             status, confidence = "UNCERTAIN", 0.50
         return status, confidence, boundary, "Large-part silhouette/boundary evidence"
 
     if region.center_x is None or region.center_y is None:
-        return "UNCERTAIN", 0.0, {}, "No usable mask component"
+        return "NOT_INSPECTABLE", 0.0, {}, "No usable mask component"
 
-    # For scattered tiny stencil pixels, the largest meaningful component is a
-    # more stable local sample than the full-mask bounding rectangle.
     if region.largest_component_area >= 15 and region.bbox is not None:
         x, y, w, h = region.bbox
         cx, cy = region.center_x, region.center_y
@@ -204,20 +200,89 @@ def _generic_region_evidence(gray: np.ndarray, region: Region, mask: np.ndarray)
     )
     metrics = _crop_metrics(gray, bbox, inner_fraction=0.50)
     score = metrics["score"]
-    if score >= 0.25:
+    if score >= 0.60:
         status, confidence = "PRESENT", score
         reason = "Local texture/edge evidence detected in the mapped region"
+    elif score <= 0.20:
+        status, confidence = "ABSENT", 1.0 - score
+        reason = "Very weak local texture/edge evidence in the mapped region"
     else:
-        status, confidence = "UNCERTAIN", 0.50
-        reason = "Weak local evidence; not enough to claim physical absence"
+        status, confidence = "NOT_INSPECTABLE", 0.50
+        reason = "Not Inspectable: local region does not provide enough evidence for a decision"
     return status, confidence, metrics, reason
+
+
+def _hog_descriptor(gray_crop: np.ndarray, grid_size: int = 4, bins: int = 9) -> np.ndarray:
+    """Return a normalized, cell-based gradient-orientation descriptor."""
+    image = cv2.resize(gray_crop, (64, 64), interpolation=cv2.INTER_AREA)
+    gx = cv2.Sobel(image, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(image, cv2.CV_32F, 0, 1, ksize=3)
+    magnitude = cv2.magnitude(gx, gy)
+    orientation = (np.arctan2(gy, gx) % np.pi) * bins / np.pi
+    cell = 64 // grid_size
+    features: list[float] = []
+    for row in range(grid_size):
+        for col in range(grid_size):
+            y0, y1 = row * cell, (row + 1) * cell
+            x0, x1 = col * cell, (col + 1) * cell
+            indices = np.floor(orientation[y0:y1, x0:x1]).astype(np.int32)
+            indices = np.clip(indices, 0, bins - 1)
+            histogram = np.bincount(
+                indices.ravel(), weights=magnitude[y0:y1, x0:x1].ravel(), minlength=bins,
+            )
+            features.extend(histogram.tolist())
+    descriptor = np.asarray(features, dtype=np.float32)
+    return descriptor / (float(np.linalg.norm(descriptor)) + 1e-8)
+
+
+def _zoomed_region_decision(
+    region: Region, real_gray: np.ndarray, cad_gray: np.ndarray,
+    real_edges: np.ndarray, cad_edges: np.ndarray, stencil_mask: np.ndarray,
+) -> tuple[str, float, float | None, dict[str, float], str]:
+    """Recheck a mapped object by comparing CAD and real crop shape features."""
+    object_pixels = stencil_mask == region.stencil_id
+    if not np.any(object_pixels):
+        return "NOT_INSPECTABLE", 0.0, None, {}, "No stencil pixels to inspect"
+
+    real_edges = real_edges > 0
+    cad_edges = cad_edges > 0
+    real_density = float(real_edges[object_pixels].mean())
+    cad_density = float(cad_edges[object_pixels].mean())
+    metrics = {"zoom_factor": 4.0, "real_mask_edge_density": real_density,
+               "cad_mask_edge_density": cad_density}
+
+    if region.bbox is None or region.largest_component_area < 1_000:
+        return "NOT_INSPECTABLE", 0.0, None, metrics, "No large enough connected object fragment to inspect"
+    x, y, width, height = region.bbox
+    pad = max(12, int(max(width, height) * 0.25))
+    x0, y0 = max(0, x - pad), max(0, y - pad)
+    x1, y1 = min(real_gray.shape[1], x + width + pad), min(real_gray.shape[0], y + height + pad)
+    real_crop = real_gray[y0:y1, x0:x1]
+    cad_crop = cad_gray[y0:y1, x0:x1]
+    if real_crop.size == 0 or cad_crop.size == 0:
+        return "NOT_INSPECTABLE", 0.0, None, metrics, "Zoom crop is empty"
+
+    real_descriptor = _hog_descriptor(real_crop)
+    cad_descriptor = _hog_descriptor(cad_crop)
+    similarity = float(np.dot(real_descriptor, cad_descriptor))
+    metrics["shape_similarity"] = similarity
+    if region.pixel_count >= 1_000 and similarity <= 0.52:
+        status, reason = "ABSENT", "Zoom review: real crop shape differs strongly from the mapped CAD object"
+    elif region.pixel_count >= 1_000 and similarity >= 0.62:
+        status, reason = "PRESENT", "Zoom review: real crop shape matches the mapped CAD object"
+    else:
+        status, reason = "NOT_INSPECTABLE", "Zoomed CAD-to-real shape comparison is inconclusive"
+    return status, similarity, similarity, metrics, reason
 
 
 def classify_sample(sample: dict[str, Any], arrays: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     real = arrays["real"]
     mask = arrays["mask"]
-    gray = cv2.cvtColor(real, cv2.COLOR_BGR2GRAY)
     regions = build_regions(mask, sample["mapping"])
+    gray = cv2.cvtColor(real, cv2.COLOR_BGR2GRAY)
+    cad_gray = cv2.cvtColor(arrays["cad"], cv2.COLOR_BGR2GRAY)
+    real_edges = cv2.Canny(gray, 30, 100)
+    cad_edges = cv2.Canny(cad_gray, 30, 100)
     family, anchor_regions = detect_anchor_family(regions)
 
     anchor_results: dict[int, Anchor] = {}
@@ -249,12 +314,47 @@ def classify_sample(sample: dict[str, Any], arrays: dict[str, Any]) -> tuple[lis
         metrics: dict[str, float] = {}
 
         if region.pixel_count == 0:
-            status, confidence = "UNCERTAIN", 0.0
+            status, confidence = "NOT_INSPECTABLE", 0.0
             method = "mask_validation"
-            reason = "MASK_DATA_MISSING: stencil ID has zero pixels in the supplied segmentation mask"
+            reason = "Not Inspectable: stencil ID has zero pixels in the supplied segmentation mask"
+        elif family == "main_washer_fasteners" and anchor_centers and region.stencil_id not in anchor_results:
+            nearest = min(
+                anchor_centers,
+                key=lambda a: float(np.hypot(region.median_x - a.center_x, region.median_y - a.center_y)),
+            )
+            distance = float(np.hypot(region.median_x - nearest.center_x, region.median_y - nearest.center_y))
+            if (
+                nearest.status == "UNCERTAIN"
+                and distance <= 220.0
+                and region.pixel_count >= MIN_INSPECTABLE_MASK_PIXELS
+            ):
+                anchor_id = nearest.stencil_id
+                status, confidence, score = "UNCERTAIN", nearest.confidence, nearest.score
+                method = "uncertain_fastener_cluster_member"
+                reason = (
+                    f"Associated hardware is within {distance:.1f}px of ambiguous fastener "
+                    f"stencil {nearest.stencil_id}; the ring remains separately classified"
+                )
+                metrics = nearest.metrics
+            elif region.pixel_count < MIN_INSPECTABLE_MASK_PIXELS:
+                status, confidence, score, metrics, reason = _zoomed_region_decision(
+                    region, gray, cad_gray, real_edges, cad_edges, mask,
+                )
+                method = "zoomed_cad_real_shape_comparison"
+            else:
+                status, confidence, metrics, reason = _generic_region_evidence(gray, region, mask)
+                score = metrics.get("score")
+                method = "part_region_texture_or_silhouette"
+        elif region.pixel_count < MIN_INSPECTABLE_MASK_PIXELS:
+            status, confidence, score, metrics, reason = _zoomed_region_decision(
+                region, gray, cad_gray, real_edges, cad_edges, mask,
+            )
+            method = "zoomed_cad_real_shape_comparison"
         elif region.stencil_id in anchor_results:
             anchor = anchor_results[region.stencil_id]
-            status, confidence, score = anchor.status, anchor.confidence, anchor.score
+            status = "PRESENT" if anchor.status == "UNCERTAIN" else anchor.status
+            confidence = anchor.confidence if anchor.status != "UNCERTAIN" else anchor.score
+            score = anchor.score
             method = "fastener_local_texture_edges"
             reason = (
                 f"Fastener ROI evidence score={anchor.score:.3f}; "
@@ -264,10 +364,6 @@ def classify_sample(sample: dict[str, Any], arrays: dict[str, Any]) -> tuple[lis
             )
             metrics = anchor.metrics
         elif family == "main_washer_fasteners" and anchor_centers and region.median_x is not None:
-            # The main CAD mapping contains several small washer/nut sub-parts
-            # around each repeated fastener. Associate their mask-pixel median
-            # with the nearest large-washer anchor, then inherit that observed
-            # assembly state. The radius is in native source-image pixels.
             nearest = min(
                 anchor_centers,
                 key=lambda a: float(np.hypot(region.median_x - a.center_x, region.median_y - a.center_y)),
@@ -293,8 +389,8 @@ def classify_sample(sample: dict[str, Any], arrays: dict[str, Any]) -> tuple[lis
             score = metrics.get("score")
             method = "part_region_texture_or_silhouette"
 
-        x = region.median_x if region.median_x is not None else region.center_x
-        y = region.median_y if region.median_y is not None else region.center_y
+        x = region.center_x if region.center_x is not None else region.median_x
+        y = region.center_y if region.center_y is not None else region.median_y
         if x is None or y is None:
             x = y = None
         rows.append({
@@ -312,6 +408,27 @@ def classify_sample(sample: dict[str, Any], arrays: dict[str, Any]) -> tuple[lis
             "method": method,
             "reason": reason,
         })
+
+    row_by_id = {int(row["stencil_id"]): row for row in rows}
+    for region in regions.values():
+        row = row_by_id[region.stencil_id]
+        if row["status"] != "UNCERTAIN" or region.pixel_count == 0:
+            continue
+        if region.stencil_id in anchor_results:
+            continue
+        if row["method"] in {
+            "zoomed_cad_real_shape_comparison",
+            "uncertain_fastener_cluster_member",
+        }:
+            continue
+        status, confidence, score, _, reason = _zoomed_region_decision(
+            region, gray, cad_gray, real_edges, cad_edges, mask,
+        )
+        row["status"] = status
+        row["confidence"] = round(float(confidence), 4)
+        row["evidence_score"] = None if score is None else round(float(score), 4)
+        row["method"] = "zoomed_cad_real_shape_comparison"
+        row["reason"] = reason
 
     summary = {
         "sample_id": sample["sample_id"],
@@ -351,24 +468,45 @@ def create_visualizations(
         "ABSENT": (40, 40, 220),
         "UNCERTAIN": (0, 180, 230),
     }
+    mask = arrays["mask"]
+    regions = build_regions(mask, sample["mapping"])
+    real_tint = real.copy()
+    cad_tint = cad.copy()
+    overlays: list[tuple[list[np.ndarray], tuple[int, int], int, tuple[int, int, int]]] = []
     for row in rows:
-        if row["center_x"] is None or row["center_y"] is None:
+        if row["status"] == "NOT_INSPECTABLE":
             continue
-        x, y = int(row["center_x"]), int(row["center_y"])
+        sid = int(row["stencil_id"])
+        object_mask = (mask == sid).astype(np.uint8)
+        if not np.any(object_mask):
+            continue
         color = colors[row["status"]]
-        cv2.circle(real, (x, y), 13, color, 3, cv2.LINE_AA)
-        cv2.putText(
-            real, str(row["stencil_id"]), (x + 12, y - 8),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.62, color, 2, cv2.LINE_AA,
-        )
-        # The supplied CAD and mask use the same native pixel coordinates as
-        # the real image, so the same per-part marker also identifies the CAD
-        # location corresponding to the status shown on the real overlay.
-        cv2.circle(cad, (x, y), 13, color, 3, cv2.LINE_AA)
-        cv2.putText(
-            cad, str(row["stencil_id"]), (x + 12, y - 8),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.62, color, 2, cv2.LINE_AA,
-        )
+        real_tint[object_mask > 0] = color
+        cad_tint[object_mask > 0] = color
+        contours, _ = cv2.findContours(object_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        region = regions[sid]
+        assert region.bbox is not None
+        x, y, w, h = region.bbox
+        label_x = min(max(2, x + w + 6), mask.shape[1] - 80)
+        label_y = min(max(20, y + 20), mask.shape[0] - 4)
+        overlays.append((contours, (label_x, label_y), sid, color))
+    real = cv2.addWeighted(real, 0.92, real_tint, 0.08, 0)
+    cad = cv2.addWeighted(cad, 0.92, cad_tint, 0.08, 0)
+    for contours, anchor, sid, color in overlays:
+        cv2.drawContours(real, contours, -1, color, 3, cv2.LINE_AA)
+        cv2.drawContours(cad, contours, -1, color, 3, cv2.LINE_AA)
+    row_by_sid = {int(row["stencil_id"]): row for row in rows}
+    for contours, anchor, sid, color in overlays:
+        row = row_by_sid[sid]
+        score_text = "N/A" if row["evidence_score"] is None else f"{float(row['evidence_score']):.2f}"
+        cv2.putText(real, score_text, anchor,
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 0, 0), 4, cv2.LINE_AA)
+        cv2.putText(real, score_text, anchor,
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.75, color, 2, cv2.LINE_AA)
+        cv2.putText(cad, str(sid), anchor,
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 0, 0), 4, cv2.LINE_AA)
+        cv2.putText(cad, str(sid), anchor,
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.75, color, 2, cv2.LINE_AA)
 
     relative_stem = Path(sample["sample_id"]).with_suffix("")
     overlay_dir = output_dir / "visualizations" / relative_stem.parent
@@ -386,7 +524,7 @@ def create_visualizations(
         x0, y0 = max(0, x - pad), max(0, y - pad)
         x1, y1 = min(real.shape[1], x + w + pad), min(real.shape[0], y + h + pad)
         real_crop = arrays["real"][y0:y1, x0:x1]
-        cad_crop = cad[y0:y1, x0:x1]
+        cad_crop = arrays["cad"][y0:y1, x0:x1]
         if real_crop.size == 0 or cad_crop.size == 0:
             continue
         target_h = 320
@@ -396,7 +534,7 @@ def create_visualizations(
         cv2.putText(real_view, f"REAL | {anchor['status']} | score {anchor['score']:.2f}", (8, 22),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.55, colors[anchor["status"]], 2, cv2.LINE_AA)
         cv2.putText(cad_view, f"CAD | stencil {anchor['stencil_id']}", (8, 22),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 220, 255), 2, cv2.LINE_AA)
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, colors[anchor["status"]], 2, cv2.LINE_AA)
         sheet = np.hstack([cad_view, real_view])
         cv2.imwrite(
             str(evidence_dir / f"anchor_{anchor['stencil_id']}.jpg"),

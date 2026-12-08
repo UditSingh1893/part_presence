@@ -4,7 +4,7 @@
 
 An inspectable classical computer-vision baseline for flagging mapped parts in
 the supplied, pixel-aligned CAD-to-physical-image samples as `PRESENT`,
-`ABSENT`, or `UNCERTAIN`.
+`ABSENT`, `UNCERTAIN`, or `NOT_INSPECTABLE`.
 
 ## Inputs
 
@@ -24,7 +24,12 @@ instructions in `README.md`.
   and gradient magnitude.
 - Use mapped mask-boundary evidence for large structural regions.
 - Associate nearby mapped sub-parts with their nearest repeated-fastener anchor.
-- Keep weak or missing-mask evidence `UNCERTAIN`.
+- Recheck small stencil regions using enlarged CAD and real crops with a
+  gradient-shape similarity comparison. Report regions without usable evidence
+  as `NOT_INSPECTABLE` and omit them from visual overlays.
+- Draw each mapped `StencilValue` object as a status-colored mask overlay.
+  Physical-image overlays label objects with evidence scores; CAD overlays use
+  stencil IDs.
 
 ## Assumptions and limitations
 
@@ -33,20 +38,22 @@ instructions in `README.md`.
   or perspective differences.
 - This is a deterministic hand-designed feature baseline, not a learned
   detector. Its thresholds may not generalize beyond the supplied samples.
-- `ABSENT` is currently emitted only for supported repeated-fastener regions.
-  Other weak evidence remains `UNCERTAIN` rather than being forced into a
-  binary decision.
+- Decisions use evidence cutoffs: anchor PRESENT/ABSENT at 0.65/0.55,
+  generic-region PRESENT/ABSENT at 0.60/0.20, and zoom shape-similarity
+  PRESENT/ABSENT at 0.62/0.52. Scores remain heuristic values.
+- `ABSENT` is currently emitted for supported repeated-fastener regions or
+  when the CAD-to-real shape comparison finds a strong mismatch inside the
+  mapped object footprint.
+  Inconclusive comparisons are `NOT_INSPECTABLE`.
 - Scores are heuristic values, not calibrated probabilities or accuracy
   measurements.
-- Zero-pixel stencil IDs are reported as `UNCERTAIN` with
-  `MASK_DATA_MISSING` in the reason.
+- Zero-pixel stencil IDs are reported as `NOT_INSPECTABLE`.
 
 ## Evaluation status
 
-Functional tests check the 32-row contract, selected missing-fastener cases,
-and zero-pixel stencil handling on five supplied images. These checks are not
-an accuracy benchmark. There are no independently adjudicated labels for all
-160 part-image pairs.
+Functional tests check the 32-row contract, stencil-value coverage, supported
+statuses, and zero-pixel handling. They are not an accuracy benchmark. There are
+no independently adjudicated labels for all part-image pairs.
 
 ## Operational guidance
 

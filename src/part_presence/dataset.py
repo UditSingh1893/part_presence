@@ -28,7 +28,6 @@ def ensure_dataset(project_root: Path) -> Path:
 
     extract_dir.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(archive, "r") as zf:
-        # Do not allow archive members to write outside the extraction directory.
         base = extract_dir.resolve()
         for member in zf.infolist():
             target = (extract_dir / member.filename).resolve()
@@ -108,7 +107,7 @@ def iter_samples(dataset_root: Path) -> list[dict[str, Any]]:
         if not real_images:
             raise DatasetError(f"No BG_*.png physical images found in {folder}")
         for image_path in real_images:
-            rel = image_path.relative_to(dataset_root.parent).as_posix()
+            rel = image_path.relative_to(dataset_root).as_posix()
             samples.append({
                 "sample_id": rel,
                 "folder": folder,

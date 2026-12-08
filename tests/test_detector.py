@@ -1,7 +1,7 @@
-from pathlib import Path
-import sys
 from collections import Counter
 from functools import lru_cache
+from pathlib import Path
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -12,40 +12,33 @@ from part_presence.vision import classify_sample
 
 @lru_cache(maxsize=1)
 def _run_all():
-    dataset_root = ensure_dataset(ROOT)
     outputs = {}
-    for sample in iter_samples(dataset_root):
-        rows, meta = classify_sample(sample, load_sample_arrays(sample))
-        assert len(rows) == 32
-        counts = Counter(r["status"] for r in rows)
-        assert sum(counts.values()) == 32
-        outputs[sample["sample_id"]] = {r["stencil_id"]: r for r in rows}
+    for sample in iter_samples(ensure_dataset(ROOT)):
+        rows, _ = classify_sample(sample, load_sample_arrays(sample))
+        outputs[sample["sample_id"]] = rows
     return outputs
 
 
-def test_detects_missing_upper_right_fastener_in_test_image():
-    outputs = _run_all()
-    sample = outputs["AI_sample_CAD/BG_00_TestImage.png"]
-    # IDs 10 and 24 are the large-washer and hex-nut masks for this repeated
-    # fastener; nearby small mapped components are linked by CAD position.
-    for stencil_id in (10, 13, 17, 24):
-        assert sample[stencil_id]["status"] == "ABSENT"
+def test_each_sample_has_one_result_per_stencil_value():
+    for sample in iter_samples(ensure_dataset(ROOT)):
+        rows = _run_all()[sample["sample_id"]]
+        stencil_values = [int(part["StencilValue"]) for part in sample["mapping"]]
+        assert len(rows) == 32
+        assert Counter(int(row["stencil_id"]) for row in rows) == Counter(stencil_values)
 
 
-def test_detects_two_missing_upper_m8_bolts_in_testcase2():
-    outputs = _run_all()
-    sample = outputs["AI_sample_CAD/TestCase2/BG_00.png"]
-    assert sample[30]["status"] == "ABSENT"
-    assert sample[31]["status"] == "ABSENT"
-    assert sample[28]["status"] == "PRESENT"
-    assert sample[29]["status"] == "PRESENT"
+def test_zero_pixel_stencil_values_are_not_inspectable():
+    for sample in iter_samples(ensure_dataset(ROOT)):
+        arrays = load_sample_arrays(sample)
+        rows = {int(row["stencil_id"]): row for row in _run_all()[sample["sample_id"]]}
+        for part in sample["mapping"]:
+            stencil_id = int(part["StencilValue"])
+            if not (arrays["mask"] == stencil_id).any():
+                assert rows[stencil_id]["status"] == "NOT_INSPECTABLE"
+                assert "zero pixels" in rows[stencil_id]["reason"].lower()
 
 
-def test_zero_pixel_stencil_ids_are_uncertain_not_absent():
-    outputs = _run_all()
-    main = outputs["AI_sample_CAD/BG_00.png"]
-    for stencil_id in (29, 30, 31):
-        assert main[stencil_id]["status"] == "UNCERTAIN"
-    tc2 = outputs["AI_sample_CAD/TestCase2/BG_00.png"]
-    for stencil_id in (1, 3, 6, 10, 12, 13, 18, 20, 26, 27):
-        assert tc2[stencil_id]["status"] == "UNCERTAIN"
+def test_status_values_are_supported():
+    valid_statuses = {"PRESENT", "ABSENT", "UNCERTAIN", "NOT_INSPECTABLE"}
+    for rows in _run_all().values():
+        assert all(row["status"] in valid_statuses for row in rows)

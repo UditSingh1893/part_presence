@@ -23,7 +23,7 @@ def write_reports(output_dir: Path, rows: list[dict[str, Any]], metadata: list[d
     summaries: dict[str, Counter] = {}
     for sample_id, sample_rows in rows_by_sample.items():
         counter = Counter(r["status"] for r in sample_rows)
-        for status in ("PRESENT", "ABSENT", "UNCERTAIN"):
+        for status in ("PRESENT", "ABSENT", "UNCERTAIN", "NOT_INSPECTABLE"):
             counter.setdefault(status, 0)
         summaries[sample_id] = counter
 
@@ -37,7 +37,7 @@ def write_reports(output_dir: Path, rows: list[dict[str, Any]], metadata: list[d
             "model": "classical_cv_baseline_v2",
             "notes": [
                 "Predictions are derived from supplied image pixels and segmentation masks.",
-                "Zero-pixel stencil IDs are UNCERTAIN, not automatically ABSENT.",
+                "Small stencil regions receive a zoomed CAD-to-real shape comparison when inspectable.",
                 "This is a heuristic baseline, not a trained or independently validated model.",
             ],
             "summaries": {k: dict(v) for k, v in summaries.items()},
@@ -49,17 +49,17 @@ def write_reports(output_dir: Path, rows: list[dict[str, Any]], metadata: list[d
 
     with (output_dir / "summary.csv").open("w", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f)
-        writer.writerow(["sample_id", "PRESENT", "ABSENT", "UNCERTAIN", "TOTAL"])
+        writer.writerow(["sample_id", "PRESENT", "ABSENT", "UNCERTAIN", "NOT_INSPECTABLE", "TOTAL"])
         for sample_id in sorted(summaries):
             c = summaries[sample_id]
-            writer.writerow([sample_id, c["PRESENT"], c["ABSENT"], c["UNCERTAIN"], sum(c.values())])
+            writer.writerow([sample_id, c["PRESENT"], c["ABSENT"], c["UNCERTAIN"], c["NOT_INSPECTABLE"], sum(c.values())])
 
     lines = [
         "PART PRESENCE DETECTION RESULTS — COMPUTER-VISION PREDICTIONS",
         "=" * 74,
         "Method: mask-coordinate regions + local texture/edge evidence + repeated-fastener grouping.",
         "These results are heuristic predictions and are not certified ground truth.",
-        "A zero-pixel stencil ID is reported as UNCERTAIN (MASK_DATA_MISSING).",
+        "Small or weak non-empty regions receive zoomed shape review; inconclusive and zero-pixel regions are described as Not Inspectable.",
         "",
     ]
     for sample_id in sorted(summaries):
@@ -67,7 +67,7 @@ def write_reports(output_dir: Path, rows: list[dict[str, Any]], metadata: list[d
         total = sum(c.values())
         lines.append(
             f"{sample_id}: PRESENT {c['PRESENT']}, ABSENT {c['ABSENT']}, "
-            f"UNCERTAIN {c['UNCERTAIN']}  (TOTAL {total}/32)"
+            f"UNCERTAIN {c['UNCERTAIN']}, NOT INSPECTABLE {c['NOT_INSPECTABLE']}  (TOTAL {total}/32)"
         )
     lines.extend([
         "",
@@ -75,13 +75,14 @@ def write_reports(output_dir: Path, rows: list[dict[str, Any]], metadata: list[d
         "- results.csv: one row per mapped part, including confidence and method",
         "- results.json: predictions, per-image summaries and anchor diagnostics",
         "- summary.csv: compact per-image counts",
-        "- visualizations/: matching status-colored stencil-ID overlays on each physical image and CAD image",
-        "- evidence/: paired CAD/real crops for each detected fastener anchor",
+        "- visualizations/: status-colored physical score and CAD stencil-ID overlays; Not Inspectable regions are omitted",
+        "- evidence/: paired CAD/real crops for repeated-fastener anchors",
         "",
         "Interpretation:",
         "- PRESENT means the mapped physical region contains sufficient visual evidence.",
-        "- ABSENT is emitted only for a detected repeated-fastener region below the negative-evidence threshold.",
-        "- UNCERTAIN means the mask is empty or the image evidence is weak/borderline.",
+        "- ABSENT is emitted for supported fastener regions or a small-object CAD-to-real shape mismatch.",
+        "- NOT_INSPECTABLE means the mapped region has no usable evidence and is omitted from overlays.",
+        "- UNCERTAIN is reserved for borderline evidence that could plausibly support either decision.",
         "- Inspect evidence crops and overlay images before using the output as final labels.",
     ])
     (output_dir / "summary.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")

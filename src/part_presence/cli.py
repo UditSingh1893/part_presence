@@ -43,10 +43,13 @@ def main(project_root: Path | None = None) -> int:
         create_visualizations(sample, arrays, rows, summary, output_dir)
         all_rows.extend(rows)
         metadata.append(summary)
-        counts = {name: sum(r["status"] == name for r in rows) for name in ("PRESENT", "ABSENT", "UNCERTAIN")}
+        counts = {
+            name: sum(r["status"] == name for r in rows)
+            for name in ("PRESENT", "ABSENT", "UNCERTAIN", "NOT_INSPECTABLE")
+        }
         print(
             f"{sample['sample_id']}: PRESENT {counts['PRESENT']}, ABSENT {counts['ABSENT']}, "
-            f"UNCERTAIN {counts['UNCERTAIN']}"
+            f"UNCERTAIN {counts['UNCERTAIN']}, NOT INSPECTABLE {counts['NOT_INSPECTABLE']}"
         )
 
     write_reports(output_dir, all_rows, metadata)
